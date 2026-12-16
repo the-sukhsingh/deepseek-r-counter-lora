@@ -1,0 +1,102 @@
+\documentclass[10pt,twocolumn]{article}
+\usepackage[margin=0.75in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{microtype}
+
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  breaklines=true,
+  frame=single,
+  backgroundcolor=\color{gray!8}
+}
+
+\title{\textbf{Teaching Subword Language Models to Count Characters:\\Spelled-Out Supervision vs.\ Direct Prediction with LoRA}}
+\author{Sukjit Singh}
+\date{December 16, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Subword tokenization causes Large Language Models (LLMs) to perceive multi-character strings as merged token chunks rather than individual characters, leading to poor character-counting accuracy. On a held-out 100-string case-insensitive benchmark (lengths 3--50), the base \texttt{deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B} model achieves only 20.0\% exact match accuracy without reasoning and 37.0\% with unconstrained chain-of-thought reasoning (collapsing to 2.9\% on strings of length 31--50). We investigate Low-Rank Adaptation (LoRA, $r=16$, $\alpha=32$, 1.03\% trainable parameters) trained with an on-the-fly synthetic data generator and $-100$ prompt label masking on a single NVIDIA Tesla T4 GPU. Comparing two supervision formats---\emph{Instant} (direct integer output) and \emph{Spelled} (explicit character-by-character rollout with running counts)---we find that Instant LoRA doubles no-reasoning accuracy to 49.0\% in 1.8\,s inference time, while Spelled LoRA (30 minutes, 12,960 examples) reaches \textbf{97.0\% exact match accuracy} (MAE 0.03), including \textbf{100.0\%} on strings of length 31--50.
+\end{abstract}
+
+\section{Introduction}
+Byte-Pair Encoding (BPE) and related subword tokenizers compress frequent character sequences into single integer IDs. Consequently, an LLM processing \texttt{"strawberry"} or \texttt{"parangaricutirimicuaro"} does not directly observe a flat array of characters, making tasks such as counting occurrences of \texttt{'r'}/\texttt{'R'} surprisingly error-prone.
+
+In reasoning models such as \texttt{DeepSeek-R1-Distill-Qwen-1.5B}, unconstrained \texttt{<think>} rollouts often over-verify or exhaust token budgets on longer strings, while skipping reasoning via prompt prefilling (\texttt{</think>\textbackslash n}) yields fast but inaccurate single-pass guesses. We study whether lightweight LoRA fine-tuning on dynamically generated synthetic strings can overcome subword blindness, and how the choice of target representation (\emph{Spelled} vs.\ \emph{Instant}) governs accuracy across string lengths.
+
+\section{Methodology}
+
+\subsection{Base Model and LoRA Architecture}
+We fine-tune \texttt{deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B} in \texttt{float16} with gradient checkpointing and input gradient hooks enabled on a single Tesla T4 (15\,GB VRAM). Base weights $W \in \mathbb{R}^{d \times k}$ remain frozen while trainable low-rank adapters $A \in \mathbb{R}^{d \times r}$ and $B \in \mathbb{R}^{r \times k}$ ($r=16$, $\alpha=32$, dropout $0.0$) are attached to all seven linear projections per Transformer block (\texttt{q\_proj}, \texttt{k\_proj}, \texttt{v\_proj}, \texttt{o\_proj}, \texttt{gate\_proj}, \texttt{up\_proj}, \texttt{down\_proj}):
+\[
+h = Wx + \frac{\alpha}{r}(BA)x = Wx + 2.0\,(BA)x.
+\]
+This yields 18,464,768 trainable parameters out of 1,795,552,768 total parameters (1.0284\%). Optimization uses AdamW ($\text{lr}=10^{-4}$).
+
+\subsection{On-the-Fly Data Generation and Label Masking}
+Rather than training on a fixed static corpus, each training batch samples fresh strings of length $L \in [3, 50]$ on the fly from four regimes (zero-\texttt{r} strings, \texttt{r}-dense strings, word-bank combinations separated by spaces or underscores, and uniform random alphanumeric strings), strictly excluding all 100 evaluation strings.
+
+Each prompt uses the chat template followed by \texttt{</think>\textbackslash n} to bypass unconstrained thinking:
+\begin{lstlisting}
+How many times does the letter r appear in : rfostr
+\end{lstlisting}
+We compare two target supervision formats:
+\begin{itemize}
+  \item \textbf{Instant}: Direct integer target (\texttt{"2"}). Batch size 32.
+  \item \textbf{Spelled}: Character-by-character rollout via \texttt{spell(s)} annotating each \texttt{'r'}/\texttt{'R'} with its running count:
+\end{itemize}
+\begin{lstlisting}
+r(1) f o s t r(2)
+so the count is 2
+\end{lstlisting}
+Batch size is 16 for Spelled due to longer target sequences. For each sequence $x = p \oplus a$ (prompt tokens $p$, answer + EOS tokens $a$), labels are constructed as $y = [-100]^{|p|} \oplus a$ (and padded with $-100$) so cross-entropy loss grades only answer tokens. Training runs under a wall-clock time budget (\texttt{TRAIN\_MINUTES}).
+
+\section{Experimental Setup}
+We evaluate all models on a held-out 100-string case-insensitive benchmark spanning lengths 3--50: 20 curated edge cases (e.g., \texttt{"strawberry"}, \texttt{"rorrim"}, \texttt{"RRRRR"}, \texttt{"regularly recurring rare errors require repair"}) and 80 seeded random strings. We report Parse Rate, Exact Match Accuracy, Mean Absolute Error (MAE) on parsed outputs, batch evaluation time (batch size 25), and accuracy by length bucket (3--15, 16--30, 31--50) and category.
+
+\section{Results and Analysis}
+
+\begin{table*}[t]
+\centering
+\caption{100-String Case-Insensitive Benchmark Results on \texttt{DeepSeek-R1-Distill-Qwen-1.5B} (Tesla T4).}
+\label{tab:results}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lccccccc}
+\toprule
+\textbf{Model / Mode} & \textbf{Parse (\%)} & \textbf{Exact Match (\%)} & \textbf{MAE} & \textbf{Time (s)} & \textbf{Len 3--15} & \textbf{Len 16--30} & \textbf{Len 31--50} \\
+\midrule
+Base (Without Reasoning) & 100.0 & 20.0 & 2.23 & 4.2 & 43.2 & 10.3 & 2.9 \\
+Base (With Reasoning, 512 tok) & 51.0 & 37.0 & 0.61 & 96.1 & 73.0 & 31.0 & 2.9 \\
+Instant LoRA (2.7 min, 3,040 ex) & 100.0 & 49.0 & 0.74 & \textbf{1.8} & 78.4 & 41.4 & 23.5 \\
+Spelled LoRA (3.0 min, 1,360 ex) & 100.0 & 84.0 & 0.56 & 58.4 & 86.5 & 86.2 & 79.4 \\
+\textbf{Spelled LoRA (30 min, 12,960 ex)} & \textbf{100.0} & \textbf{97.0} & \textbf{0.03} & 29.7 & \textbf{94.6} & \textbf{96.6} & \textbf{100.0} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
+Table~\ref{tab:results} summarizes all runs:
+\begin{itemize}
+  \item \textbf{Base Model Bottlenecks}: Without reasoning, the base model achieves only 20.0\% accuracy. Enabling 512-token \texttt{<think>} reasoning improves short-string accuracy (73.0\% on lengths 3--15) and lowers MAE to 0.61, but 49\% of responses hit the 512-token cap before emitting a final answer, and accuracy on lengths 31--50 collapses to 2.9\%.
+  \item \textbf{Instant LoRA vs.\ Spelled LoRA}: Direct supervision (Instant LoRA, 95 steps, loss $\approx 0.38$) more than doubles no-reasoning accuracy (20.0\% $\to$ 49.0\%) in just 1.8\,s, but still degrades sharply with length (78.4\% $\to$ 41.4\% $\to$ 23.5\%). In contrast, Spelled LoRA (810 steps, loss $\approx 0.001$) externalizes character indexing into sequential tokens, achieving \textbf{97.0\%} overall (90.0\% curated, 98.8\% random) and \textbf{100.0\%} on lengths 31--50.
+  \item \textbf{Cross-Mode Transfer}: Evaluating the Spelled-only LoRA with a forced direct prefill (\texttt{so the count is }) yields 16.0\% accuracy, confirming that the adapter relies on the spelled rollout to compute the count.
+\end{itemize}
+
+\subsection{Qualitative Comparison}
+On \texttt{"regularly recurring rare errors require repair"} (length 46, true count 14):
+\begin{itemize}
+  \item \textbf{Instant LoRA}: predicts \texttt{10} (single-pass undercount).
+  \item \textbf{Spelled LoRA}: outputs \texttt{r(1) e g u l a r(2) ... r(13) e p a i r(14)\textbackslash nso the count is 14} (exact match).
+\end{itemize}
+
+\section{Conclusion}
+Subword-tokenized LLMs struggle with character counting in a single forward pass even after LoRA fine-tuning. Decomposing the task into an explicit character-spelling rollout with running counts (\texttt{spell()}) paired with $-100$ label masking and on-the-fly synthetic generation enables a 1.5B model on a free T4 GPU to reach 97.0\% exact match accuracy (and 100.0\% on 31--50 character strings) in 30 minutes of training.
+
+\end{document}
