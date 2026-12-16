@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.csv
+.ipynb_checkpoints/
+r-counter-lora/
+r-counter-instant-lora/
+paper/*.aux
+paper/*.log
+paper/*.out
+paper/*.toc
+paper/*.bbl
+paper/*.blg
